@@ -332,8 +332,9 @@ def _list_image_library(force: bool = False) -> list[tuple[str, str]]:
                 reference = f"{CALENDAR_IMAGE_LIBRARY_DRIVE_PREFIX}{item['id']}"
                 assets.append((label, reference))
                 properties = item.get("appProperties") or {}
-                for prop in ICON_MEMORY_PROPERTIES:
-                    value = properties.get(prop)
+                for prop, value in properties.items():
+                    if prop not in ICON_MEMORY_PROPERTIES and not prop.startswith("kind_"):
+                        continue
                     if value and (prop, value) not in icon_memory:  # 新しい順なので最初が最新
                         icon_memory[(prop, value)] = reference
             st.session_state["_drive_library_list_cache"] = {
@@ -411,8 +412,74 @@ def normalize_teacher_name(name: str) -> str:
     return text[:30]  # Driveのメタデータ上限に収める
 
 
+PREFECTURES = (
+    "北海道 青森 岩手 宮城 秋田 山形 福島 茨城 栃木 群馬 埼玉 千葉 東京 神奈川 新潟 富山 石川 福井 山梨 長野 "
+    "岐阜 静岡 愛知 三重 滋賀 京都 大阪 兵庫 奈良 和歌山 鳥取 島根 岡山 広島 山口 徳島 香川 愛媛 高知 福岡 "
+    "佐賀 長崎 熊本 大分 宮崎 鹿児島 沖縄 札幌 仙台 横浜 名古屋 神戸 博多 天神 梅田 難波 渋谷 新宿 池袋 銀座 表参道"
+).split()
+OFFLINE_WORDS = ("オフ会", "忘年会", "新年会", "懇親会", "交流会", "飲み会", "ランチ会")
+# 講師がいない定例イベント（予定の種類ごとに画像を記憶する）
+EVENT_KIND_WORDS = (
+    ("万垢オン会", ("万垢", "オン会")),
+    ("オン会", ("オン会",)),
+    ("マネーセミナー", ("マネーセミナー",)),
+    ("アイレポート", ("アイレポート",)),
+)
+
+
+def _offline_region(text: str) -> str:
+    """「@東京」「＠大阪府」や地名から開催地域を取り出す。"""
+    match = re.search(r"[@＠]\s*([^\s@＠【】\[\]()（）、,・/]+)", text)
+    region = match.group(1) if match else ""
+    if not region:
+        region = next((name for name in PREFECTURES if name in text), "")
+    if len(region) > 2 and region[-1] in "都府県市" and region != "京都":
+        region = region[:-1]
+    return region[:12]
+
+
+def event_memory_kind(event: dict) -> str:
+    """オン会・オフ会（地域別）・マネーセミナー等、講師ではなく種類で画像を決める予定の種類名。"""
+    text = re.sub(r"[\s　]+", "", " ".join(
+        str(event.get(key, "") or "") for key in ("_raw_summary", "event_name", "event_type")
+    ))
+    for kind, words in EVENT_KIND_WORDS:
+        if all(word in text for word in words):
+            return kind
+    has_location_mark = bool(re.search(r"[@＠]", text))
+    if any(word in text for word in OFFLINE_WORDS) or has_location_mark:
+        region = _offline_region(text)
+        if region:
+            return f"オフ会（{region}）"
+        if any(word in text for word in OFFLINE_WORDS):
+            return "オフ会"
+    return ""
+
+
+def _kind_property(kind: str) -> str:
+    # Driveのメタデータのキーは英数字にしておく（種類名はハッシュ化）
+    return "kind_" + hashlib.sha1(kind.encode("utf-8")).hexdigest()[:12]
+
+
+def event_icon_memory_labels(event: dict) -> list[str]:
+    kind = event_memory_kind(event)
+    if kind:
+        return [f"「{kind}」の予定"]
+    labels = []
+    for prop, value in event_icon_memory_keys(event):
+        labels.append(f"@{value}" if prop == "instagram_user" else f"講師名「{value}」")
+    return labels
+
+
 def event_icon_memory_keys(event: dict) -> list[tuple[str, str]]:
-    """予定から記憶照合用のキー（Instagramアカウント、講師名）を取り出す。"""
+    """予定から記憶照合用のキーを取り出す。
+
+    オン会・オフ会などの種類で決まる予定は種類ごと（オフ会は地域ごと）、
+    それ以外はInstagramアカウント → 講師名 の順。
+    """
+    kind = event_memory_kind(event)
+    if kind:
+        return [(_kind_property(kind), "1")]
     keys = []
     username = instagram_username(event.get("instagram_url", "") or "")
     if username:
@@ -1923,14 +1990,11 @@ if GOOGLE_API_AVAILABLE:
                             on_selected=lambda path, event=focused_event: _remember_event_image(event, path),
                             remembered_path=remembered_event_image(focused_event, icon_memory_map),
                         )
-                        memory_labels = [
-                            f"@{value}" if prop == "instagram_user" else f"講師名「{value}」"
-                            for prop, value in event_icon_memory_keys(focused_event)
-                        ]
+                        memory_labels = event_icon_memory_labels(focused_event)
                         if memory_labels:
                             st.caption(
-                                f"💡 選んだ画像は {'・'.join(memory_labels)} のアイコンとして記憶され、"
-                                "同じ講師の他の予定や翌月以降にも自動で設定されます。"
+                                f"💡 選んだ画像は {'・'.join(memory_labels)} の画像として記憶され、"
+                                "同じ講師・同じ種類の予定や翌月以降にも自動で設定されます。"
                                 "違う場合は別の画像を選び直せば、記憶も置き換わります。"
                             )
                     elif st.session_state[focus_key] == "text":
