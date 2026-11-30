@@ -13,6 +13,7 @@ import csv
 import hashlib
 import io
 import base64
+import json
 import re
 import time
 import urllib.request
@@ -324,17 +325,19 @@ def _list_image_library(force: bool = False) -> list[tuple[str, str]]:
                 fields="files(id,name,modifiedTime,appProperties)",
             ).execute().get("files", [])
             assets = []
-            instagram_map = {}
+            icon_memory = {}
             for item in files:
                 name = item.get("name", "image")
                 label = name.split("__", 1)[-1]
                 reference = f"{CALENDAR_IMAGE_LIBRARY_DRIVE_PREFIX}{item['id']}"
                 assets.append((label, reference))
-                username = (item.get("appProperties") or {}).get("instagram_user")
-                if username and username not in instagram_map:  # 新しい順なので最初が最新
-                    instagram_map[username] = reference
+                properties = item.get("appProperties") or {}
+                for prop in ICON_MEMORY_PROPERTIES:
+                    value = properties.get(prop)
+                    if value and (prop, value) not in icon_memory:  # 新しい順なので最初が最新
+                        icon_memory[(prop, value)] = reference
             st.session_state["_drive_library_list_cache"] = {
-                "at": time.monotonic(), "assets": assets, "instagram": instagram_map,
+                "at": time.monotonic(), "assets": assets, "icon_memory": icon_memory,
             }
             return assets
         except Exception:
@@ -393,20 +396,57 @@ def _save_image_library_asset(uploaded_file) -> tuple[str, str]:
         return "", f"Google Driveへの保存に失敗しました: {e}"
 
 
-def _instagram_image_map() -> dict:
-    """Instagramユーザー名 → ライブラリ画像 の対応表（講師アイコンの記憶）。"""
+ICON_MEMORY_PROPERTIES = ("instagram_user", "teacher_name")
+EVENT_IMAGE_NONE = "__none__"  # 「画像なし（記憶も使わない）」を表す保存値
+
+
+def normalize_teacher_name(name: str) -> str:
+    """講師名を照合用に正規化する（空白・敬称・記号を除去）。"""
+    text = re.sub(r"[\s　]+", "", str(name or ""))
+    text = re.sub(r"^[【\[（(].*?[】\]）)]", "", text)  # 先頭の【ジャンル】を除く
+    text = re.sub(r"(講師|先生|さん|様)$", "", text)
+    text = text.strip("・:：-_ ").lower()
+    if not text or "instagram.com" in text or text.startswith("http"):
+        return ""
+    return text[:30]  # Driveのメタデータ上限に収める
+
+
+def event_icon_memory_keys(event: dict) -> list[tuple[str, str]]:
+    """予定から記憶照合用のキー（Instagramアカウント、講師名）を取り出す。"""
+    keys = []
+    username = instagram_username(event.get("instagram_url", "") or "")
+    if username:
+        keys.append(("instagram_user", username))
+    teacher = normalize_teacher_name(event.get("teacher_name", "") or "")
+    if teacher:
+        keys.append(("teacher_name", teacher))
+    return keys
+
+
+def _icon_memory_map() -> dict:
+    """{(プロパティ名, 値): 画像パス} の対応表。Drive上の記憶＋この画面で選んだもの。"""
     _list_image_library()
-    mapping = dict((st.session_state.get("_drive_library_list_cache") or {}).get("instagram") or {})
-    mapping.update(st.session_state.get("_instagram_image_map_local") or {})
+    mapping = dict((st.session_state.get("_drive_library_list_cache") or {}).get("icon_memory") or {})
+    mapping.update(st.session_state.get("_icon_memory_local") or {})
     return mapping
 
 
-def _remember_instagram_image(instagram_url: str, path: str) -> None:
-    """予定に選んだ画像を、その講師（Instagramアカウント）のアイコンとして記憶する。"""
-    username = instagram_username(instagram_url)
-    if not username or not path:
+def remembered_event_image(event: dict, mapping: dict):
+    """Instagramアカウント → 講師名 の順で記憶済みの画像を探す。"""
+    for memory_key in event_icon_memory_keys(event):
+        if memory_key in mapping:
+            return mapping[memory_key]
+    return None
+
+
+def _remember_event_image(event: dict, path: str) -> None:
+    """予定に選んだ画像を、その講師（Instagramアカウント・講師名）のアイコンとして記憶する。"""
+    memory_keys = event_icon_memory_keys(event)
+    if not memory_keys or not path or path == EVENT_IMAGE_NONE:
         return
-    st.session_state.setdefault("_instagram_image_map_local", {})[username] = path
+    local = st.session_state.setdefault("_icon_memory_local", {})
+    for memory_key in memory_keys:
+        local[memory_key] = path
     if not str(path).startswith(CALENDAR_IMAGE_LIBRARY_DRIVE_PREFIX):
         return
     service = _get_image_library_drive_service()
@@ -415,19 +455,174 @@ def _remember_instagram_image(instagram_url: str, path: str) -> None:
     try:
         file_id = str(path)[len(CALENDAR_IMAGE_LIBRARY_DRIVE_PREFIX):]
         folder_id = _get_image_library_drive_folder(service)
-        safe_username = username.replace("'", "")
-        query = (
-            f"'{folder_id}' in parents and trashed=false and "
-            f"appProperties has {{ key='instagram_user' and value='{safe_username}' }}"
-        )
-        old_files = service.files().list(q=query, spaces="drive", fields="files(id)", pageSize=20).execute().get("files", [])
-        for old in old_files:
-            if old["id"] != file_id:
-                service.files().update(fileId=old["id"], body={"appProperties": {"instagram_user": None}}).execute()
-        service.files().update(fileId=file_id, body={"appProperties": {"instagram_user": username}}).execute()
+        for prop, value in memory_keys:
+            safe_value = value.replace("\\", "").replace("'", "")
+            query = (
+                f"'{folder_id}' in parents and trashed=false and "
+                f"appProperties has {{ key='{prop}' and value='{safe_value}' }}"
+            )
+            old_files = service.files().list(
+                q=query, spaces="drive", fields="files(id)", pageSize=20
+            ).execute().get("files", [])
+            for old in old_files:
+                if old["id"] != file_id:
+                    service.files().update(fileId=old["id"], body={"appProperties": {prop: None}}).execute()
+        service.files().update(
+            fileId=file_id, body={"appProperties": dict(memory_keys)}
+        ).execute()
         _invalidate_image_library_cache()
     except Exception:
         pass
+
+
+# ---- カレンダー編集履歴（月ごとの編集内容をDriveに保存し、次回続きから編集） ----
+CALENDAR_HISTORY_DRIVE_FOLDER = "SnsClub カレンダー編集履歴"
+CALENDAR_HISTORY_LOCAL_DIR = os.path.join(CALENDAR_ASSET_DIR, "history")
+
+
+def _calendar_history_state(year: int, month: int) -> dict:
+    """保存対象（確定済みの設定）のセッション値だけを集める。"""
+    pattern = re.compile(
+        rf"^(calendar_saved_[a-z0-9_]+|calendar_event_library_path)_{int(year)}_{int(month)}_[0-9a-f]{{16}}$"
+    )
+    return {
+        key: value for key, value in st.session_state.items()
+        if isinstance(key, str) and pattern.match(key)
+        and (value is None or isinstance(value, (str, int, float, bool)))
+    }
+
+
+def _calendar_history_name(year: int, month: int, extension: str) -> str:
+    return f"calendar_{int(year)}-{int(month):02d}.{extension}"
+
+
+def _get_calendar_history_drive_folder(service) -> str:
+    query = (
+        "mimeType='application/vnd.google-apps.folder' and trashed=false and "
+        "appProperties has { key='snsclub_calendar_history' and value='1' }"
+    )
+    files = service.files().list(q=query, spaces="drive", fields="files(id)", pageSize=1).execute().get("files", [])
+    if files:
+        return files[0]["id"]
+    metadata = {
+        "name": CALENDAR_HISTORY_DRIVE_FOLDER,
+        "mimeType": "application/vnd.google-apps.folder",
+        "appProperties": {"snsclub_calendar_history": "1"},
+    }
+    return service.files().create(body=metadata, fields="id").execute()["id"]
+
+
+def _history_drive():
+    """(service, folder_id) を返す。Driveが使えなければ (None, None)。"""
+    service = _get_image_library_drive_service()
+    if service is None or not _image_library_drive_scope_granted():
+        return None, None
+    try:
+        return service, _get_calendar_history_drive_folder(service)
+    except Exception:
+        return None, None
+
+
+def _find_history_file(service, folder_id: str, name: str):
+    safe_name = name.replace("'", "")
+    files = service.files().list(
+        q=f"'{folder_id}' in parents and trashed=false and name='{safe_name}'",
+        spaces="drive", fields="files(id,modifiedTime)", pageSize=1,
+    ).execute().get("files", [])
+    return files[0]["id"] if files else None
+
+
+def _write_history_blob(year: int, month: int, extension: str, data: bytes, mimetype: str) -> bool:
+    name = _calendar_history_name(year, month, extension)
+    service, folder_id = _history_drive()
+    if service is not None:
+        try:
+            media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mimetype, resumable=False)
+            file_id = _find_history_file(service, folder_id, name)
+            if file_id:
+                service.files().update(fileId=file_id, media_body=media).execute()
+            else:
+                service.files().create(
+                    body={"name": name, "parents": [folder_id]}, media_body=media, fields="id"
+                ).execute()
+            return True
+        except Exception:
+            pass
+    try:
+        os.makedirs(CALENDAR_HISTORY_LOCAL_DIR, exist_ok=True)
+        with open(os.path.join(CALENDAR_HISTORY_LOCAL_DIR, name), "wb") as f:
+            f.write(data)
+        return True
+    except OSError:
+        return False
+
+
+def _read_history_blob(year: int, month: int, extension: str) -> bytes:
+    name = _calendar_history_name(year, month, extension)
+    service, folder_id = _history_drive()
+    if service is not None:
+        try:
+            file_id = _find_history_file(service, folder_id, name)
+            if not file_id:
+                return b""
+            output = io.BytesIO()
+            downloader = MediaIoBaseDownload(output, service.files().get_media(fileId=file_id))
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+            return output.getvalue()
+        except Exception:
+            return b""
+    try:
+        with open(os.path.join(CALENDAR_HISTORY_LOCAL_DIR, name), "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def _delete_history_blobs(year: int, month: int) -> None:
+    names = [_calendar_history_name(year, month, ext) for ext in ("json", "png")]
+    service, folder_id = _history_drive()
+    if service is not None:
+        for name in names:
+            try:
+                file_id = _find_history_file(service, folder_id, name)
+                if file_id:
+                    service.files().delete(fileId=file_id).execute()
+            except Exception:
+                pass
+    for name in names:
+        try:
+            os.remove(os.path.join(CALENDAR_HISTORY_LOCAL_DIR, name))
+        except OSError:
+            pass
+
+
+def _save_calendar_history(year: int, month: int, state: dict) -> bool:
+    payload = {
+        "version": 1,
+        "year": int(year),
+        "month": int(month),
+        "saved_at": datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y-%m-%d %H:%M"),
+        "state": state,
+    }
+    data = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+    return _write_history_blob(year, month, "json", data, "application/json")
+
+
+def _load_calendar_history(year: int, month: int):
+    data = _read_history_blob(year, month, "json")
+    if not data:
+        return None
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) and isinstance(payload.get("state"), dict) else None
+
+
+def _calendar_state_fingerprint(state: dict) -> str:
+    return hashlib.sha1(json.dumps(state, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _touch_image_library_asset(path: str) -> None:
@@ -461,7 +656,7 @@ def _delete_image_library_asset(path: str) -> None:
 
 def _render_image_library_picker(
     selected_path_key: str, widget_prefix: str, columns_count: int = 6, page_size: int = 24,
-    on_selected=None,
+    on_selected=None, remembered_path=None,
 ) -> None:
     """共通画像ライブラリをサムネイルで表示し、選択結果を保存する。"""
     st.markdown("### 🖼️ 画像ライブラリ")
@@ -516,23 +711,39 @@ def _render_image_library_picker(
     )
     page_assets = assets[(int(page) - 1) * page_size:int(page) * page_size]
     current_path = st.session_state.get(selected_path_key)
+    if not current_path and remembered_path:
+        memory_col1, memory_col2 = st.columns([1, 5])
+        with memory_col1:
+            st.image(_read_saved_asset(remembered_path), width=64)
+        with memory_col2:
+            st.caption("🧠 この講師の記憶済みアイコンを自動で設定しています。違う場合は別の画像を選んでください。")
 
     columns = st.columns(columns_count)
     with columns[0]:
-        st.markdown("#### 画像なし")
+        st.markdown("#### 自動／なし")
         if st.button(
-            "自動取得を使用" if current_path else "✓ 自動取得",
+            "✓ 自動" if not current_path else "自動にする",
             key=f"{widget_prefix}_auto",
             use_container_width=True,
+            help="記憶済みの講師アイコン → Instagram → カテゴリ別イラスト の順で自動設定します。",
         ):
             st.session_state[selected_path_key] = None
+            st.rerun()
+        if st.button(
+            "✓ 画像なし" if current_path == EVENT_IMAGE_NONE else "画像なし",
+            key=f"{widget_prefix}_none",
+            use_container_width=True,
+            help="この予定だけ、記憶済みアイコンやInstagram画像を使いません。",
+        ):
+            st.session_state[selected_path_key] = EVENT_IMAGE_NONE
             st.rerun()
     for index, (_, path) in enumerate(page_assets, start=1):
         with columns[index % columns_count]:
             st.image(_read_saved_asset(path), use_column_width=True)
             selected = current_path == path
+            auto_selected = not current_path and remembered_path == path
             if st.button(
-                "✓ 選択中" if selected else "この画像を選択",
+                "✓ 選択中" if selected else ("✓ 自動設定中" if auto_selected else "この画像を選択"),
                 key=f"{widget_prefix}_asset_{hashlib.sha1(path.encode()).hexdigest()[:12]}",
                 type="primary" if selected else "secondary",
                 use_container_width=True,
@@ -1436,6 +1647,67 @@ if GOOGLE_API_AVAILABLE:
                             value = "gradient" if value == "グラデーション" else "solid"
                         event_copy[field] = value
 
+                # ---- 編集履歴：同じ月の前回の編集内容を読み込み、続きから修正できるようにする ----
+                history_month = (int(image_year), int(image_month))
+                history_loaded_key = f"calendar_history_loaded_{history_month[0]}_{history_month[1]}"
+                history_info_key = f"calendar_history_info_{history_month[0]}_{history_month[1]}"
+                history_fingerprint_key = f"calendar_history_fingerprint_{history_month[0]}_{history_month[1]}"
+                if history_loaded_key not in st.session_state:
+                    st.session_state[history_loaded_key] = True
+                    with st.spinner("前回の編集履歴を確認中…"):
+                        history = _load_calendar_history(*history_month)
+                    if history and history.get("state"):
+                        for key, value in history["state"].items():
+                            if key not in st.session_state:
+                                st.session_state[key] = value
+                        st.session_state[history_info_key] = {
+                            "saved_at": history.get("saved_at", ""),
+                            "count": len(history["state"]),
+                            "loaded": True,
+                        }
+                    st.session_state[history_fingerprint_key] = _calendar_state_fingerprint(
+                        _calendar_history_state(*history_month)
+                    )
+                history_info = st.session_state.get(history_info_key)
+                if history_info:
+                    with st.container(border=True):
+                        if history_info.get("loaded"):
+                            st.markdown(
+                                f"🕘 **{history_month[0]}年{history_month[1]}月の前回の編集内容を読み込みました。**"
+                                f"続きから修正できます。（最終保存：{history_info.get('saved_at') or '不明'}）"
+                            )
+                        else:
+                            st.markdown(
+                                f"💾 **編集内容は自動保存されています**（最終保存：{history_info.get('saved_at')}）。"
+                                "次回この月を開くと続きから修正できます。"
+                            )
+                        history_col1, history_col2 = st.columns(2)
+                        with history_col1:
+                            show_last_key = f"calendar_history_show_png_{history_month[0]}_{history_month[1]}"
+                            if st.toggle("前回生成した画像を表示", key=show_last_key):
+                                last_png = _read_history_blob(*history_month, "png")
+                                if last_png:
+                                    st.image(last_png, use_container_width=True)
+                                else:
+                                    st.caption("前回生成した画像は保存されていません。")
+                        with history_col2:
+                            if st.button(
+                                "🗑️ 履歴を破棄して最初から編集",
+                                key=f"calendar_history_reset_{history_month[0]}_{history_month[1]}",
+                                help="この月の編集内容（文字・画像・背景など）をすべて初期状態に戻します。",
+                            ):
+                                month_marker = f"_{history_month[0]}_{history_month[1]}_"
+                                for key in list(st.session_state.keys()):
+                                    if isinstance(key, str) and key.startswith("calendar_") and month_marker in key:
+                                        st.session_state.pop(key, None)
+                                _delete_history_blobs(*history_month)
+                                st.session_state[history_loaded_key] = True
+                                st.session_state.pop(history_info_key, None)
+                                st.session_state[history_fingerprint_key] = _calendar_state_fingerprint({})
+                                st.rerun()
+                else:
+                    st.caption("💾 編集内容は自動で保存され、次回この月を開いたときに続きから修正できます。")
+
                 st.markdown("### 🖼️ 画像プレビュー編集")
                 st.caption(
                     "カレンダー画像内の予定を直接クリックすると、文字・画像・背景色を編集できます。"
@@ -1450,11 +1722,14 @@ if GOOGLE_API_AVAILABLE:
                 active_index = int(st.session_state[target_key])
                 active_id = calendar_event_key(month_events[active_index], active_index)
 
-                instagram_image_map = _instagram_image_map()
+                icon_memory_map = _icon_memory_map()
 
-                def remembered_instagram_image(event):
-                    """画像を個別に選んでいない予定は、記憶済みの講師アイコンを使う。"""
-                    return instagram_image_map.get(instagram_username(event.get("instagram_url", "")))
+                def resolve_event_image(event_copy, saved_path):
+                    """個別に選んだ画像 → 記憶済みの講師アイコン の順で使う画像を決める。"""
+                    if saved_path == EVENT_IMAGE_NONE:
+                        event_copy["instagram_url"] = ""  # 自動取得もしない
+                        return None
+                    return saved_path or remembered_event_image(event_copy, icon_memory_map)
 
                 preview_events = []
                 preview_event_images = {}
@@ -1506,7 +1781,7 @@ if GOOGLE_API_AVAILABLE:
                             )
                     apply_background_settings(event_copy, event_id, use_draft=event_id == active_id)
                     saved_image_path_key = f"calendar_event_library_path_{int(image_year)}_{int(image_month)}_{event_id}"
-                    image_path = st.session_state.get(saved_image_path_key) or remembered_instagram_image(event_copy)
+                    image_path = resolve_event_image(event_copy, st.session_state.get(saved_image_path_key))
                     if image_path:
                         image_data = _read_saved_asset(image_path)
                         if image_data:
@@ -1571,8 +1846,8 @@ if GOOGLE_API_AVAILABLE:
                                         )
                                         st.session_state[saved_path_key] = drag_value["path"]
                                         _touch_image_library_asset(drag_value["path"])
-                                        _remember_instagram_image(
-                                            month_events[event_index_by_key[clicked_event_key]].get("instagram_url", ""),
+                                        _remember_event_image(
+                                            month_events[event_index_by_key[clicked_event_key]],
                                             drag_value["path"],
                                         )
                                     else:
@@ -1645,15 +1920,18 @@ if GOOGLE_API_AVAILABLE:
                             f"calendar_side_library_{int(image_year)}_{int(image_month)}_{focused_id}",
                             columns_count=5,
                             page_size=20,
-                            on_selected=lambda path, url=focused_event.get("instagram_url", ""): (
-                                _remember_instagram_image(url, path)
-                            ),
+                            on_selected=lambda path, event=focused_event: _remember_event_image(event, path),
+                            remembered_path=remembered_event_image(focused_event, icon_memory_map),
                         )
-                        focused_username = instagram_username(focused_event.get("instagram_url", ""))
-                        if focused_username:
+                        memory_labels = [
+                            f"@{value}" if prop == "instagram_user" else f"講師名「{value}」"
+                            for prop, value in event_icon_memory_keys(focused_event)
+                        ]
+                        if memory_labels:
                             st.caption(
-                                f"💡 選んだ画像は @{focused_username} のアイコンとして記憶され、"
-                                "同じInstagramリンクを持つ他の予定・翌月以降にも自動で使われます。"
+                                f"💡 選んだ画像は {'・'.join(memory_labels)} のアイコンとして記憶され、"
+                                "同じ講師の他の予定や翌月以降にも自動で設定されます。"
+                                "違う場合は別の画像を選び直せば、記憶も置き換わります。"
                             )
                     elif st.session_state[focus_key] == "text":
                         st.info(f"予定を編集：{event_label}")
@@ -1826,7 +2104,7 @@ if GOOGLE_API_AVAILABLE:
                                 )
                             )
                     apply_background_settings(event_copy, event_id, use_draft=False)
-                    selected_path = st.session_state.get(image_path_key) or remembered_instagram_image(event_copy)
+                    selected_path = resolve_event_image(event_copy, st.session_state.get(image_path_key))
                     if selected_path:
                         image_data = _read_saved_asset(selected_path)
                         if image_data:
@@ -1841,6 +2119,19 @@ if GOOGLE_API_AVAILABLE:
                         "Instagram": event_copy.get("instagram_url", ""),
                     })
                 st.dataframe(preview_rows, use_container_width=True, height=260)
+
+                # 確定済みの編集内容が変わっていたら履歴へ自動保存する。
+                current_history_state = _calendar_history_state(*history_month)
+                current_fingerprint = _calendar_state_fingerprint(current_history_state)
+                if st.session_state.get(history_fingerprint_key) != current_fingerprint:
+                    if _save_calendar_history(*history_month, current_history_state):
+                        st.session_state[history_fingerprint_key] = current_fingerprint
+                        st.session_state[history_info_key] = {
+                            "saved_at": datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y-%m-%d %H:%M"),
+                            "count": len(current_history_state),
+                            "loaded": bool((st.session_state.get(history_info_key) or {}).get("loaded")),
+                        }
+                        st.toast("編集内容を履歴に保存しました", icon="💾")
 
                 with st.expander("🗂️ 画像ライブラリを管理"):
                     st.caption("画像は最後に使用した順で表示されます。最大300件まで登録できます。")
@@ -1969,6 +2260,7 @@ if GOOGLE_API_AVAILABLE:
                         event_images=event_images,
                     )
                     st.session_state["calendar_image_png"] = png_data
+                    _write_history_blob(int(image_year), int(image_month), "png", png_data, "image/png")
                     st.session_state["calendar_image_name"] = f"{int(image_year)}年{int(image_month)}月_わくわく予定カレンダー.png"
                     if failed_instagram:
                         st.warning(
