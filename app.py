@@ -1175,11 +1175,27 @@ def _apply_template_keyword_match(event_data: dict) -> dict:
 
 
 def _validate_announcement_event(generator: AnnouncementGenerator, event_data: dict) -> tuple[bool, list[str]]:
-    """告知文生成用の検証。初心者ツール相談会では講師名を要求しない。"""
+    """告知文生成用の検証。
+
+    講師名・ジャンル・Instagramは、その種別のテンプレート本文で {{変数}} として
+    使われているときだけ必須にする（オン会・万垢オン会・初心者ツール相談会などは講師なし）。
+    """
     is_valid, errors = generator.validate_event_data(event_data)
     event_type = str(event_data.get("event_type", "") or "")
-    if "初心者ツール相談会" in event_type:
-        errors = [error for error in errors if "teacher_name" not in error]
+    templates_text = "\n".join(
+        str(rec.get("template", "") or "") for rec in _find_template_records(event_type)
+    )
+    if "初心者ツール相談会" in event_type and not templates_text:
+        templates_text = " "  # テンプレート未同期でも講師名は不要
+    if templates_text:
+        optional_fields = [
+            field for field in ("teacher_name", "genre", "instagram_url")
+            if "{{" + field + "}}" not in templates_text
+        ]
+        errors = [
+            error for error in errors
+            if not any(f"'{field}'" in error for field in optional_fields)
+        ]
         is_valid = not errors
     return is_valid, errors
 
