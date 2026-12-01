@@ -146,8 +146,17 @@ try:
     if hasattr(_google_calendar_client, "fetch_spreadsheet_values"):
         fetch_spreadsheet_values = _google_calendar_client.fetch_spreadsheet_values
     else:
-        def fetch_spreadsheet_values(*args, **kwargs):
-            raise RuntimeError("google_calendar_client.pyを最新版へ更新してください。")
+        # google_calendar_client.py が古い版で上書きされても、テンプレート同期を止めない。
+        def fetch_spreadsheet_values(credentials, spreadsheet_id, range_name):
+            from googleapiclient.discovery import build as _build_google_service
+
+            result = (
+                _build_google_service("sheets", "v4", credentials=credentials)
+                .spreadsheets().values()
+                .get(spreadsheetId=spreadsheet_id, range=range_name)
+                .execute()
+            )
+            return result.get("values", [])
 except Exception as exc:
     GOOGLE_API_AVAILABLE = False
     GOOGLE_API_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
