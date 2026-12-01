@@ -147,6 +147,24 @@ def get_calendar_service(credentials: "Credentials"):
     return build("calendar", "v3", credentials=credentials)
 
 
+def fetch_spreadsheet_values(
+    credentials: "Credentials",
+    spreadsheet_id: str,
+    range_name: str,
+) -> List[List[Any]]:
+    """非公開Googleスプレッドシートの指定範囲を取得する。"""
+    if not GOOGLE_API_AVAILABLE:
+        return []
+    service = build("sheets", "v4", credentials=credentials)
+    result = (
+        service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=range_name)
+        .execute()
+    )
+    return result.get("values", [])
+
+
 def fetch_calendar_list(credentials: "Credentials") -> List[Dict]:
     """
     アクセス可能なカレンダー一覧を取得する。

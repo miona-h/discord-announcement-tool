@@ -146,8 +146,17 @@ try:
     if hasattr(_google_calendar_client, "fetch_spreadsheet_values"):
         fetch_spreadsheet_values = _google_calendar_client.fetch_spreadsheet_values
     else:
-        def fetch_spreadsheet_values(*args, **kwargs):
-            raise RuntimeError("google_calendar_client.pyを最新版へ更新してください。")
+        # google_calendar_client.py が古い版で上書きされても、テンプレート同期を止めない。
+        def fetch_spreadsheet_values(credentials, spreadsheet_id, range_name):
+            from googleapiclient.discovery import build as _build_google_service
+
+            result = (
+                _build_google_service("sheets", "v4", credentials=credentials)
+                .spreadsheets().values()
+                .get(spreadsheetId=spreadsheet_id, range=range_name)
+                .execute()
+            )
+            return result.get("values", [])
 except Exception as exc:
     GOOGLE_API_AVAILABLE = False
     GOOGLE_API_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
@@ -1043,7 +1052,87 @@ def _sync_templates_from_google_sheet(creds) -> int:
     ok, msg = _save_template_records(sheet_records)
     if not ok:
         raise RuntimeError(msg)
+    synced_at = datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y/%m/%d %H:%M")
+    _backup_templates_to_drive(synced_at)
+    st.session_state["template_source"] = {"kind": "sheet", "at": synced_at}
     return len(sheet_records)
+
+
+# ---- テンプレートの控え（最後にスプレッドシートから取得できた版をGoogleドライブに保存） ----
+# Streamlit Cloud ではサーバー上の保存ファイルが再起動のたびに消え、GitHub上の
+# templates/templates.csv（古い版）に戻ってしまう。取得に失敗したときはドライブの控えを使う。
+TEMPLATE_BACKUP_DRIVE_FOLDER = "SnsClub テンプレート控え"
+TEMPLATE_BACKUP_FILE_NAME = "templates_backup.csv"
+
+
+def _template_backup_drive():
+    service = _get_image_library_drive_service()
+    if service is None or not _image_library_drive_scope_granted():
+        return None, None
+    query = (
+        "mimeType='application/vnd.google-apps.folder' and trashed=false and "
+        "appProperties has { key='snsclub_template_backup' and value='1' }"
+    )
+    files = service.files().list(q=query, spaces="drive", fields="files(id)", pageSize=1).execute().get("files", [])
+    if files:
+        return service, files[0]["id"]
+    folder = service.files().create(
+        body={
+            "name": TEMPLATE_BACKUP_DRIVE_FOLDER,
+            "mimeType": "application/vnd.google-apps.folder",
+            "appProperties": {"snsclub_template_backup": "1"},
+        },
+        fields="id",
+    ).execute()
+    return service, folder["id"]
+
+
+def _backup_templates_to_drive(synced_at: str) -> bool:
+    """今のテンプレートCSVをドライブへ控えとして保存する（失敗しても同期自体は成功扱い）。"""
+    try:
+        with open(TEMPLATE_CSV_PATH, "rb") as f:
+            data = f.read()
+        service, folder_id = _template_backup_drive()
+        if service is None:
+            return False
+        media = MediaIoBaseUpload(io.BytesIO(data), mimetype="text/csv", resumable=False)
+        body = {"appProperties": {"synced_at": synced_at}}
+        file_id = _find_history_file(service, folder_id, TEMPLATE_BACKUP_FILE_NAME)
+        if file_id:
+            service.files().update(fileId=file_id, body=body, media_body=media).execute()
+        else:
+            service.files().create(
+                body={**body, "name": TEMPLATE_BACKUP_FILE_NAME, "parents": [folder_id]},
+                media_body=media, fields="id",
+            ).execute()
+        return True
+    except Exception:
+        return False
+
+
+def _restore_templates_from_drive_backup() -> str:
+    """ドライブの控えをテンプレートとして読み込む。成功したら控えの保存日時を返す。"""
+    service, folder_id = _template_backup_drive()
+    if service is None:
+        return ""
+    files = service.files().list(
+        q=f"'{folder_id}' in parents and trashed=false and name='{TEMPLATE_BACKUP_FILE_NAME}'",
+        spaces="drive", fields="files(id,appProperties,modifiedTime)", pageSize=1,
+    ).execute().get("files", [])
+    if not files:
+        return ""
+    output = io.BytesIO()
+    downloader = MediaIoBaseDownload(output, service.files().get_media(fileId=files[0]["id"]))
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    records = _parse_template_csv(output.getvalue().decode("utf-8-sig"))
+    ok, msg = _save_template_records(records)
+    if not ok:
+        raise RuntimeError(msg)
+    synced_at = (files[0].get("appProperties") or {}).get("synced_at") or files[0].get("modifiedTime", "")[:16]
+    st.session_state["template_source"] = {"kind": "drive_backup", "at": synced_at}
+    return synced_at or "日時不明"
 
 
 def _keyword_groups(text: str) -> list[list[str]]:
@@ -1274,6 +1363,36 @@ if GOOGLE_API_AVAILABLE and st.session_state.get("google_credentials"):
         except Exception as e:
             # カレンダー等の利用は止めず、テンプレート管理タブで再試行できるようにする。
             st.session_state["template_sheet_auto_error"] = str(e)
+            # 古い同梱テンプレートに戻らないよう、ドライブの控え（最後に取得できた版）を使う。
+            if not st.session_state.get("template_backup_restore_tried"):
+                st.session_state["template_backup_restore_tried"] = True
+                try:
+                    _restore_templates_from_drive_backup()
+                except Exception:
+                    pass
+
+# スプレッドシートの最新版を使えていないときは、どの画面でも目立つように知らせる。
+_template_source = st.session_state.get("template_source") or {}
+if _template_source.get("kind") != "sheet":
+    if _template_source.get("kind") == "drive_backup":
+        st.warning(
+            "⚠️ **スプレッドシートの最新テンプレートを読み込めていません。**"
+            f"Googleドライブに保存してある控え（{_template_source.get('at')} 時点）を使っています。"
+            "スプレッドシートを最近変更した場合は、テンプレート管理タブの"
+            "「スプレッドシートの変更をツールへ反映」を押してから告知文を作成してください。"
+        )
+    elif st.session_state.get("google_credentials"):
+        st.error(
+            "🚨 **スプレッドシートのテンプレートを読み込めていません。古いテンプレートで告知文が作られます。**"
+            "テンプレート管理タブの「スプレッドシートの変更をツールへ反映」を押してください。"
+            + (f"（詳細：{st.session_state.get('template_sheet_auto_error')}）"
+               if st.session_state.get("template_sheet_auto_error") else "")
+        )
+    else:
+        st.info(
+            "ℹ️ Googleと連携すると、スプレッドシートの最新テンプレートが自動で読み込まれます。"
+            "連携前はツールに同梱のテンプレートが使われます。"
+        )
 
 tab_names = ["🔗 Googleカレンダーと連携", "🖼️ カレンダー画像", "✏️ 手動入力", "📝 テンプレート管理"]
 if not GOOGLE_API_AVAILABLE:
