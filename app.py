@@ -1243,28 +1243,50 @@ def _generate_announcement_items(generator: AnnouncementGenerator, event_data: d
     return items
 
 
+def _infer_event_year(month: int, event_year=None) -> int:
+    """開催年が分からない場合は、今日に一番近くなる年を選ぶ（12月に1月分を作る場合は翌年）。"""
+    from datetime import datetime
+    try:
+        if event_year:
+            return int(event_year)
+    except (TypeError, ValueError):
+        pass
+    today = datetime.now(ZoneInfo("Asia/Tokyo"))
+    month_index = today.year * 12 + today.month
+    candidates = (today.year - 1, today.year, today.year + 1)
+    return min(candidates, key=lambda y: abs(y * 12 + int(month) - month_index))
+
+
+def _format_post_date(dt) -> str:
+    """配信日の表示形式：2027/1/4"""
+    return f"{dt.year}/{dt.month}/{dt.day}"
+
+
 def _get_post_date_time(
     event_type: str,
     event_date: str,
     event_time: str,
     delivery_time: str = "",
     delivery_day: str = "",
+    event_year=None,
 ):
     """
     delivery_day（当日／前日）と delivery_time があればスプレッドシート設定を優先する。
     対応形式: HH:MM / 当日HH:MM / 前日HH:MM / 15分前 / 開始15分前。
     空欄の場合は従来どおりイベント種別から判定する。
-    戻り値: (日付文字列 "M/D", 時間文字列 "HH:MM")
+    戻り値: (日付文字列 "YYYY/M/D", 時間文字列 "HH:MM")
     """
     from datetime import datetime, timedelta
-    year = datetime.now().year
     post_date_str, post_time_str = str(event_date), str(event_time)
     try:
         parts = str(event_date).strip().split("/")
-        if len(parts) >= 2:
-            m, d = int(parts[0]), int(parts[1])
+        if len(parts) >= 3:  # 2027/1/4 形式
+            event_year, m, d = int(parts[0]), int(parts[1]), int(re.match(r"\d+", parts[2]).group())
+        elif len(parts) >= 2:
+            m, d = int(parts[0]), int(re.match(r"\d+", parts[1]).group())
         else:
             return (event_date, "18:00" if "事前告知" in str(event_type) else event_time)
+        year = _infer_event_year(m, event_year)
         event_dt = datetime(year, m, d)
         setting = re.sub(r"\s+", "", str(delivery_time or "").strip())
         selected_day = re.sub(r"\s+", "", str(delivery_day or "").strip())
@@ -1275,38 +1297,38 @@ def _get_post_date_time(
             if ":" in t:
                 h, mi = [int(v) for v in t.split(":", 1)]
                 post_dt = datetime(year, m, d, h, mi) - timedelta(minutes=int(relative_match.group(1)))
-                return (f"{post_dt.month}/{post_dt.day}", f"{post_dt.hour:02d}:{post_dt.minute:02d}")
+                return (_format_post_date(post_dt), f"{post_dt.hour:02d}:{post_dt.minute:02d}")
         elif fixed_match:
             day_label, hour, minute = fixed_match.groups()
             day_label = day_label or selected_day
             post_dt = event_dt - timedelta(days=1 if day_label == "前日" else 0)
-            return (f"{post_dt.month}/{post_dt.day}", f"{int(hour):02d}:{int(minute):02d}")
+            return (_format_post_date(post_dt), f"{int(hour):02d}:{int(minute):02d}")
         elif selected_day in ("前日", "当日"):
             post_dt = event_dt - timedelta(days=1 if selected_day == "前日" else 0)
             default_time = "18:00" if selected_day == "前日" else "08:00"
-            return (f"{post_dt.month}/{post_dt.day}", default_time)
+            return (_format_post_date(post_dt), default_time)
 
         if "当日告知" in str(event_type):
-            post_date_str = f"{m}/{d}"
+            post_date_str = _format_post_date(event_dt)
             post_time_str = "08:00"
         elif "事前告知" in str(event_type):
             prev = event_dt - timedelta(days=1)
-            post_date_str = f"{prev.month}/{prev.day}"
+            post_date_str = _format_post_date(prev)
             post_time_str = "18:00"
         elif "間もなく開始" in str(event_type) or "まもなく" in str(event_type):
-            post_date_str = f"{m}/{d}"
+            post_date_str = _format_post_date(event_dt)
             t = str(event_time).strip()
             if ":" in t:
                 parts_t = t.split(":")
                 h = int(parts_t[0])
                 mi = int(parts_t[1]) if len(parts_t) > 1 else 0
                 t_dt = datetime(year, m, d, h, mi) - timedelta(minutes=15)
-                post_date_str = f"{t_dt.month}/{t_dt.day}"
+                post_date_str = _format_post_date(t_dt)
                 post_time_str = f"{t_dt.hour:02d}:{t_dt.minute:02d}"
             else:
                 post_time_str = t
         else:
-            post_date_str = f"{m}/{d}"
+            post_date_str = _format_post_date(event_dt)
             post_time_str = "18:00" if "事前告知" in str(event_type) else str(event_time)
     except Exception:
         post_date_str = event_date
@@ -1664,6 +1686,7 @@ if GOOGLE_API_AVAILABLE:
                                     ev_row.get("time", ""),
                                     item.get("delivery_time", ""),
                                     item.get("delivery_day", ""),
+                                    ev_row.get("_year"),
                                 )
                                 rows.append({
                                     "メッセージ": item["message"].replace("\r", "\n"),
