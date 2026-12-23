@@ -304,6 +304,10 @@ def api_event_to_event_data(api_event: Dict, parse_event_name_fn) -> Dict[str, A
     date_str, time_str = _format_date_time(start)
     event_data["date"] = date_str
     event_data["time"] = time_str
+    # 配信日を「2027/1/4」のように年付きで出すため、開催年も保持する。
+    start_text = str(start.get("dateTime") or start.get("date") or "")
+    if re.match(r"\d{4}-", start_text):
+        event_data["_year"] = int(start_text[:4])
 
     instagram_url = _extract_instagram_from_description(description)
     if instagram_url:
