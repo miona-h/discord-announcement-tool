@@ -17,6 +17,27 @@ GENRE_NORMALIZE = {"子育て": "育児"}
 WEEKDAY_JA = ["月", "火", "水", "木", "金", "土", "日"]
 
 
+def _infer_year(month: int) -> int:
+    """年が分からない日付は、今日に一番近くなる年にする（12月に翌年1月分を作る場合は翌年）。"""
+    today = datetime.now()
+    month_index = today.year * 12 + today.month
+    candidates = (today.year - 1, today.year, today.year + 1)
+    return min(candidates, key=lambda y: abs(y * 12 + int(month) - month_index))
+
+
+def _event_year(ev: Dict[str, Any]) -> int:
+    """予定の開催年。Googleカレンダー由来なら _year、なければ月から推定。"""
+    try:
+        if ev.get("_year"):
+            return int(ev["_year"])
+    except (TypeError, ValueError):
+        pass
+    try:
+        return _infer_year(int(str(ev.get("date", "")).strip().split("/")[0]))
+    except (ValueError, IndexError):
+        return datetime.now().year
+
+
 def _parse_date_for_sort(date_str: str, time_str: str, year: int) -> datetime:
     """date "2/24", time "21:00" を datetime に変換（ソート用）"""
     if not date_str or not time_str:
@@ -111,11 +132,10 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
           → 特別講義（あれば）→ 講師対談 → 生徒対談
           → ジャンル特化グルコン（ジャンルごと・日付順）
     """
-    year = datetime.now().year
     # 内部用キーを除いたコピーで、1イベント1件（当日告知のみ）
     clean = []
     for ed in events:
-        ev = {k: v for k, v in ed.items() if not k.startswith("_")}
+        ev = {k: v for k, v in ed.items() if not k.startswith("_") or k == "_year"}
         et = ev.get("event_type", "")
         event_identity = f"{et} {ev.get('event_name', '')}"
         if "成果報告" in event_identity:
@@ -157,7 +177,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
             other.append(ev)
 
     def sort_by_date(lst):
-        return sorted(lst, key=lambda e: _parse_date_for_sort(e.get("date", ""), e.get("time", ""), year))
+        return sorted(lst, key=lambda e: _parse_date_for_sort(e.get("date", ""), e.get("time", ""), _event_year(e)))
 
     instructor = sort_by_date(instructor)
     student = sort_by_date(student)
@@ -174,7 +194,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
         lines.append("## 【フォロワー別グルコン】")
         lines.append("")
         for i, ev in enumerate(follower_events, 1):
-            date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), year)
+            date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), _event_year(ev))
             event_name = str(ev.get("event_name", "")).strip() or "フォロワー別グルコン"
             lines.append(f"{_num(i)}開催日：{date_fmt}")
             lines.append(f"イベント名：{event_name}")
@@ -184,7 +204,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
     # その他ジャンル（未分類イベントがある場合のみ、最上部に表示）
     if other:
         for ev in other:
-            date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), year)
+            date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), _event_year(ev))
             event_name = str(ev.get("event_name", "")).strip() or "イベント名未設定"
             # 予定名がすでに【】で始まる場合は、その表記をそのまま見出しに使う。
             heading = event_name if event_name.startswith("【") else f"【{event_name}】"
@@ -200,7 +220,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
         for i, ev in enumerate(online_events, 1):
             et = ev.get("event_type", "")
             event_label = "万垢生限定オン会" if "万垢" in et else "SnsClubオン会"
-            date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), year)
+            date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), _event_year(ev))
             lines.append(f"{_num(i)}{event_label}")
             lines.append(f"開催日：{date_fmt}")
             lines.append("")
@@ -218,7 +238,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
         )
         lines.append("")
         for i, ev in enumerate(beginner_events, 1):
-            date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), year)
+            date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), _event_year(ev))
             lines.append(f"{_num(i)}開催日：{date_fmt}")
             lines.append("")
         lines.append("")
@@ -229,7 +249,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
         lines.append("## 【特別講義】")
         lines.append("")
         for i, ev in enumerate(special, 1):
-            date_fmt = _format_date_long(ev.get("date", ""), ev.get("time", ""), year)
+            date_fmt = _format_date_long(ev.get("date", ""), ev.get("time", ""), _event_year(ev))
             lines.append(f"{_num(i)}開催日：{date_fmt}")
             lines.append(f"講師：{ev.get('teacher_name', '')}")
             if ev.get("instagram_url"):
@@ -242,7 +262,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
     lines.append("")
     if instructor:
         for ev in instructor:
-            date_fmt = _format_date_long(ev.get("date", ""), ev.get("time", ""), year)
+            date_fmt = _format_date_long(ev.get("date", ""), ev.get("time", ""), _event_year(ev))
             lines.append(f"開催日：{date_fmt}")
             lines.append(f"講師：{ev.get('teacher_name', '')}")
             if ev.get("instagram_url"):
@@ -258,7 +278,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
     lines.append("")
     if student:
         for i, ev in enumerate(student, 1):
-            date_fmt = _format_date_long(ev.get("date", ""), ev.get("time", ""), year)
+            date_fmt = _format_date_long(ev.get("date", ""), ev.get("time", ""), _event_year(ev))
             lines.append(f"{_num(i)}開催日：{date_fmt}")
             lines.append(str(ev.get("teacher_name", "")))
             if ev.get("instagram_url"):
@@ -294,7 +314,7 @@ def build_monthly_overview(events: List[Dict[str, Any]], month_str: str) -> str:
             lines.append(f"## {emoji}{label}")
             lines.append("")
             for i, ev in enumerate(group, 1):
-                date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), year)
+                date_fmt = _format_date_short(ev.get("date", ""), ev.get("time", ""), _event_year(ev))
                 lines.append(f"{_num(i)}開催日：{date_fmt}")
                 lines.append(f"講師：{ev.get('teacher_name', '')}")
                 if ev.get("instagram_url"):
